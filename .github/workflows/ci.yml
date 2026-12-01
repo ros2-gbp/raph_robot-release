@@ -25,6 +25,7 @@ jobs:
   industrial_ci:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         ROS_DISTRO: [jazzy]
         ROS_REPO: [testing, main]
@@ -38,4 +39,4 @@ jobs:
         uses: "ros-industrial/industrial_ci@master"
         env:
           UPSTREAM_WORKSPACE: "github:RaphRover/raph_common#main"
-          CMAKE_ARGS: "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+          CMAKE_ARGS: "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_CLANG_TIDY=ON"

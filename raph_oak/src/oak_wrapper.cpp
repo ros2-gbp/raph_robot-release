@@ -20,278 +20,409 @@
 
 #include "raph_oak/oak_wrapper.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-// OpenCV
-#include <opencv2/core/hal/interface.h>
-
-#include <opencv2/core/mat.hpp>
-#include <opencv2/core/types.hpp>
-#include <opencv2/imgproc.hpp>
-
 // DepthAI
-#include "XLink/XLinkPublicDefines.h"
-#include "depthai-shared/common/CameraBoardSocket.hpp"
-#include "depthai-shared/common/UsbSpeed.hpp"
-#include "depthai-shared/datatype/RawImgFrame.hpp"
+#include "depthai/beta/datatype/Classifications.hpp"
+#include "depthai/common/CameraBoardSocket.hpp"
+#include "depthai/common/UsbSpeed.hpp"
 #include "depthai/device/CalibrationHandler.hpp"
-#include "depthai/device/DataQueue.hpp"
 #include "depthai/device/Device.hpp"
+#include "depthai/pipeline/datatype/ADatatype.hpp"
+#include "depthai/pipeline/datatype/Buffer.hpp"
+#include "depthai/pipeline/datatype/CameraControl.hpp"
+#include "depthai/pipeline/datatype/EncodedFrame.hpp"
+#include "depthai/pipeline/datatype/GateControl.hpp"
 #include "depthai/pipeline/datatype/IMUData.hpp"
+#include "depthai/pipeline/datatype/ImgDetections.hpp"
 #include "depthai/pipeline/datatype/ImgFrame.hpp"
+#include "depthai/pipeline/datatype/PointCloudData.hpp"
+#include "depthai/pipeline/datatype/SegmentationMask.hpp"
 #include "depthai/pipeline/datatype/StereoDepthConfig.hpp"
 #include "depthai/xlink/XLinkConnection.hpp"
 
+// XLink
+#include "XLink/XLinkPublicDefines.h"
+
 // ROS
-#include "depthai_bridge/ImageConverter.hpp"
-#include "depthai_bridge/ImuConverter.hpp"
-#include "depthai_bridge/depthaiUtility.hpp"
 #include "raph_oak/camera_info.hpp"
+#include "raph_oak/control.hpp"
+#include "raph_oak/conversions.hpp"
+#include "raph_oak/demand.hpp"
+#include "raph_oak/nn_model.hpp"
+#include "raph_oak/nn_overlay.hpp"
 #include "raph_oak/oak_wrapper_parameters.hpp"
 #include "raph_oak/parameters.hpp"
 #include "raph_oak/pipeline.hpp"
+#include "raph_oak/streams.hpp"
 #include "rclcpp/logging.hpp"
 #include "rclcpp/node.hpp"
 #include "rclcpp/node_options.hpp"
 #include "rclcpp/parameter.hpp"
-#include "rclcpp/publisher.hpp"
 #include "rclcpp/utilities.hpp"
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/msg/compressed_image.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
+#include "std_msgs/msg/header.hpp"
+#include "std_srvs/srv/trigger.hpp"
+#include "vision_msgs/msg/classification.hpp"
+#include "vision_msgs/msg/detection2_d_array.hpp"
+#include "vision_msgs/msg/label_info.hpp"
 
 using namespace std::chrono_literals;
 
 namespace raph_oak
 {
 
-static const std::vector<std::string> UsbStrings = {"UNKNOWN", "LOW",   "FULL",
-                                                    "HIGH",    "SUPER", "SUPER_PLUS"};
+static const std::vector<std::string> kUsbStrings = {"UNKNOWN", "LOW",   "FULL",
+                                                     "HIGH",    "SUPER", "SUPER_PLUS"};
+
+// How long the ~/capture_still service waits for the triggered frame to arrive from the device
+static constexpr std::chrono::milliseconds kStillCaptureTimeout{2000};
+
+// Minimum time between stopping the stereo sensors and starting them again. A start sent shortly
+// after a stop is ignored by the camera and the stereo streams stay silent.
+static constexpr std::chrono::milliseconds kStereoRestartDelay{3000};
+
+// How many of the best classes a classification model publishes, a model can have a thousand
+static constexpr std::size_t kMaxClassifications = 5;
 
 OakWrapper::OakWrapper(rclcpp::NodeOptions options)
-: Node("oak_wrapper", options),
-  steady_base_time_(std::chrono::steady_clock::now()),
-  param_listener_(get_node_parameters_interface())
+: Node("oak_wrapper", options), param_listener_(get_node_parameters_interface())
 {
-  ros_base_time_ = rclcpp::Clock().now();
   update_parameters();
   parameter_callback_handle_ = this->add_post_set_parameters_callback(
     std::bind(&OakWrapper::post_set_parameters_callback, this, std::placeholders::_1));
 
   this->create_ros_publishers();
+  this->create_ros_services();
 
-  imu_converter_ = std::make_shared<dai::rosBridge::ImuConverter>(
-    "oak_imu_frame", dai::ros::ImuSyncMethod::LINEAR_INTERPOLATE_GYRO, 0.001, 0.00001);
+  imu_converter_.emplace(tf_frame("oak_imu_frame"), 0.001, 0.00001);
+  pointcloud_converter_.emplace(tf_frame("oak_stereo_camera_optical_frame"));
 
   check_timer_ = create_wall_timer(100ms, std::bind(&OakWrapper::check_timer_callback, this));
 }
 
+std::string OakWrapper::tf_frame(const std::string & frame) const
+{
+  return params_.tf_frame_prefix + frame;
+}
+
 void OakWrapper::create_ros_publishers()
 {
-  // RGB
-  rgb_img_pub_ = create_publisher<sensor_msgs::msg::Image>("~/rgb/image_raw", 10);
-  rgb_cam_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>("~/rgb/camera_info", 10);
-
-  // RGB Compressed
-  rgb_compressed_pub_ =
-    create_publisher<sensor_msgs::msg::CompressedImage>("~/rgb/image_raw/compressed", 10);
-
-  // Left
-  left_img_pub_ = create_publisher<sensor_msgs::msg::Image>("~/left/image_raw", 10);
-  left_cam_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>("~/left/camera_info", 10);
-
-  // Left Compressed
-  left_compressed_pub_ =
-    create_publisher<sensor_msgs::msg::CompressedImage>("~/left/image_raw/compressed", 10);
-
-  // Left Rect
-  left_rect_img_pub_ = create_publisher<sensor_msgs::msg::Image>("~/left_rect/image_rect", 10);
-  left_rect_cam_info_pub_ =
-    create_publisher<sensor_msgs::msg::CameraInfo>("~/left_rect/camera_info", 10);
-
-  // Left Rect Compressed
-  left_rect_compressed_pub_ =
-    create_publisher<sensor_msgs::msg::CompressedImage>("~/left_rect/image_rect/compressed", 10);
-
-  // Right
-  right_img_pub_ = create_publisher<sensor_msgs::msg::Image>("~/right/image_raw", 10);
-  right_cam_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>("~/right/camera_info", 10);
-
-  // Right Compressed
-  right_compressed_pub_ =
-    create_publisher<sensor_msgs::msg::CompressedImage>("~/right/image_raw/compressed", 10);
-
-  // Right Rect
-  right_rect_img_pub_ = create_publisher<sensor_msgs::msg::Image>("~/right_rect/image_rect", 10);
-  right_rect_cam_info_pub_ =
-    create_publisher<sensor_msgs::msg::CameraInfo>("~/right_rect/camera_info", 10);
-
-  // Right Rect Compressed
-  right_rect_compressed_pub_ =
-    create_publisher<sensor_msgs::msg::CompressedImage>("~/right_rect/image_rect/compressed", 10);
-
-  // Depth
-  stereo_depth_pub_ = create_publisher<sensor_msgs::msg::Image>("~/stereo/image_raw", 10);
-  stereo_cam_info_pub_ = create_publisher<sensor_msgs::msg::CameraInfo>("~/stereo/camera_info", 10);
+  for (const auto & spec : kImageStreamSpecs) {
+    if (spec.needs_nn && !params_.nn.enabled) {
+      continue;
+    }
+    auto & publisher_set = image_publisher_sets_[get_image_index(spec.id)];
+    const std::string topic = std::string("~/") + spec.topic;
+    publisher_set.image_pub = create_publisher<sensor_msgs::msg::Image>(topic, 1);
+    if (spec.has_compressed()) {
+      publisher_set.compressed_pub =
+        create_publisher<sensor_msgs::msg::CompressedImage>(topic + "/compressed", 1);
+    }
+    publisher_set.camera_info_pub =
+      create_publisher<sensor_msgs::msg::CameraInfo>(std::string("~/") + spec.info_topic, 1);
+  }
 
   // IMU
   imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("~/imu/data_raw", 10);
+
+  // Pointcloud
+  pointcloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/points", 1);
+
+  // Still Image
+  const auto still_qos = rclcpp::QoS(1).transient_local();
+  still_image_pub_ =
+    create_publisher<sensor_msgs::msg::Image>("~/rgb_still/image_still", still_qos);
+  still_cam_info_pub_ =
+    create_publisher<sensor_msgs::msg::CameraInfo>("~/rgb_still/camera_info", still_qos);
+}
+
+void OakWrapper::create_nn_publishers(const PipelineDetails & details)
+{
+  if (!details.nn_kind) {
+    return;
+  }
+
+  switch (*details.nn_kind) {
+    case NnKind::DETECTION:
+      if (!nn_detections_pub_) {
+        nn_detections_pub_ =
+          create_publisher<vision_msgs::msg::Detection2DArray>("~/nn/detections", 1);
+      }
+      // Instance segmentation: the mask of the detections
+      if (details.nn_has_masks && !nn_segmentation_pub_) {
+        nn_segmentation_pub_ = create_publisher<sensor_msgs::msg::Image>("~/nn/segmentation", 1);
+      }
+      break;
+    case NnKind::CLASSIFICATION:
+      if (!nn_classification_pub_) {
+        nn_classification_pub_ =
+          create_publisher<vision_msgs::msg::Classification>("~/nn/classification", 1);
+      }
+      break;
+    case NnKind::SEGMENTATION:
+      if (!nn_segmentation_pub_) {
+        nn_segmentation_pub_ = create_publisher<sensor_msgs::msg::Image>("~/nn/segmentation", 1);
+        nn_label_info_pub_ = create_publisher<vision_msgs::msg::LabelInfo>(
+          "~/nn/segmentation/label_info", rclcpp::QoS(1).transient_local());
+      }
+      // The names of the classes do not change, but a new pipeline gets a new start
+      if (!details.nn_labels.empty()) {
+        std_msgs::msg::Header header;
+        header.frame_id = tf_frame("oak_rgb_camera_optical_frame");
+        header.stamp = now();
+        nn_label_info_pub_->publish(to_ros_label_info(details.nn_labels, header));
+      }
+      break;
+  }
+
+  if (!nn_overlay_pub_) {
+    nn_overlay_pub_ = create_publisher<sensor_msgs::msg::Image>("~/nn/overlay", 1);
+  }
+}
+
+void OakWrapper::create_ros_services()
+{
+  capture_still_srv_ = create_service<std_srvs::srv::Trigger>(
+    "~/capture_still",
+    std::bind(&OakWrapper::capture_still, this, std::placeholders::_1, std::placeholders::_2));
 }
 
 void OakWrapper::fill_camera_info(const dai::CalibrationHandler & calibration_handler)
 {
-  // Only used to get camera info matrices
-  auto img_converter = dai::rosBridge::ImageConverter(false);
+  calibration_handler_ = calibration_handler;
 
-  // RGB
-  rgb_camera_info_ = get_rotated_camera_info(img_converter.calibrationToCameraInfo(
-    calibration_handler, dai::CameraBoardSocket::CAM_A, params_.rgb.width, params_.rgb.height));
-  rgb_camera_info_.header.frame_id = "oak_rgb_camera_optical_frame";
+  const auto camera_info = [&](dai::CameraBoardSocket socket, uint32_t width, uint32_t height) {
+    return calibration_to_camera_info(calibration_handler, socket, width, height);
+  };
+  const auto publisher_calibration_info =
+    [this](ImageStreamId stream_id) -> sensor_msgs::msg::CameraInfo & {
+    return image_publisher_sets_[get_image_index(stream_id)].calibration_info;
+  };
 
-  // Left (physically right camera, but becomes left after 180 degree rotation)
-  left_camera_info_ = get_rotated_camera_info(img_converter.calibrationToCameraInfo(
-    calibration_handler, calibration_handler.getStereoRightCameraId(), params_.mono.width,
-    params_.mono.height));
-  left_camera_info_.header.frame_id = "oak_left_camera_optical_frame";
+  // The camera is mounted upside down, so the images are rotated by 180 degrees and the physically
+  // right camera is the left one and the other way round
+  const auto left_socket = calibration_handler.getStereoRightCameraId();
+  const auto right_socket = calibration_handler.getStereoLeftCameraId();
+  const auto mono_width = static_cast<uint32_t>(params_.mono.width);
+  const auto mono_height = static_cast<uint32_t>(params_.mono.height);
 
-  // Left Rect
-  left_rect_camera_info_ = get_rotated_camera_info(
-    img_converter.calibrationToCameraInfo(
-      calibration_handler, calibration_handler.getStereoRightCameraId(), params_.mono.width,
-      params_.mono.height),
-    true);
-  left_rect_camera_info_.header.frame_id = "oak_left_camera_optical_frame";
+  publisher_calibration_info(ImageStreamId::RGB) = get_rotated_camera_info(camera_info(
+    dai::CameraBoardSocket::CAM_A, static_cast<uint32_t>(params_.rgb.width),
+    static_cast<uint32_t>(params_.rgb.height)));
+  publisher_calibration_info(ImageStreamId::LEFT) =
+    get_rotated_camera_info(camera_info(left_socket, mono_width, mono_height));
+  publisher_calibration_info(ImageStreamId::LEFT_RECT) =
+    get_rotated_camera_info(camera_info(left_socket, mono_width, mono_height), true);
+  publisher_calibration_info(ImageStreamId::RIGHT) =
+    get_rotated_camera_info(camera_info(right_socket, mono_width, mono_height));
+  publisher_calibration_info(ImageStreamId::RIGHT_RECT) =
+    get_rotated_camera_info(camera_info(right_socket, mono_width, mono_height), true);
 
-  // Right (physically left camera, but becomes right after 180 degree rotation)
-  right_camera_info_ = get_rotated_camera_info(img_converter.calibrationToCameraInfo(
-    calibration_handler, calibration_handler.getStereoLeftCameraId(), params_.mono.width,
-    params_.mono.height));
-  right_camera_info_.header.frame_id = "oak_right_camera_optical_frame";
+  // The undistorted RGB image has the pose of the RGB camera, without its distortion
+  auto & rgb_rect_info = publisher_calibration_info(ImageStreamId::RGB_RECT);
+  rgb_rect_info = publisher_calibration_info(ImageStreamId::RGB);
+  std::fill(rgb_rect_info.d.begin(), rgb_rect_info.d.end(), 0.0);
 
-  // Right Rect
-  right_rect_camera_info_ = get_rotated_camera_info(
-    img_converter.calibrationToCameraInfo(
-      calibration_handler, calibration_handler.getStereoLeftCameraId(), params_.mono.width,
-      params_.mono.height),
-    true);
-  right_rect_camera_info_.header.frame_id = "oak_right_camera_optical_frame";
+  // The network input comes from the RGB camera. The frame is resized and letterboxed but not
+  // undistorted, so the distortion of the calibration still applies
+  publisher_calibration_info(ImageStreamId::NN_PASSTHROUGH) =
+    publisher_calibration_info(ImageStreamId::RGB);
 
-  // Depth
-  stereo_camera_info_ = img_converter.calibrationToCameraInfo(
-    calibration_handler, calibration_handler.getStereoRightCameraId(), params_.mono.width,
-    params_.mono.height);
-  stereo_camera_info_.header.frame_id = "oak_stereo_camera_optical_frame";
+  // Depth: aligned to the rectified right sensor, which is the left image after the rotation, at
+  // half the mono resolution. Only a fallback: the camera info of every depth frame is built from
+  // the intrinsics DepthAI attaches to it.
+  auto & depth_info = publisher_calibration_info(ImageStreamId::DEPTH);
+  depth_info = get_scaled_camera_info(
+    publisher_calibration_info(ImageStreamId::LEFT_RECT), params_.mono.width / 2,
+    params_.mono.height / 2);
+  depth_info.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  depth_info.p[3] = 0.0;
+
+  for (const auto & spec : kImageStreamSpecs) {
+    publisher_calibration_info(spec.id).header.frame_id = tf_frame(spec.frame_id);
+  }
+}
+
+sensor_msgs::msg::CameraInfo OakWrapper::get_still_camera_info(dai::ImgFrame & frame)
+{
+  // Same sensor as the RGB stream, but at the full resolution the still frame came in at. The
+  // calibration provides the distortion and the fallback if the frame has no intrinsics
+  auto calibration_info = get_rotated_camera_info(calibration_to_camera_info(
+    *calibration_handler_, dai::CameraBoardSocket::CAM_A, frame.getWidth(), frame.getHeight()));
+  calibration_info.header.frame_id = tf_frame("oak_rgb_camera_optical_frame");
+
+  return get_camera_info_from_frame(
+    frame.getTransformation(), frame.getWidth(), frame.getHeight(), calibration_info,
+    get_image_stream_spec(ImageStreamId::RGB).rotated_at_sensor);
+}
+
+void OakWrapper::run_pipeline()
+{
+  Params pipeline_params = params_;
+  if (nn_failed_starts_ >= kMaxNnStartAttempts) {
+    pipeline_params.nn.enabled = false;
+  }
+
+  pipeline_details_ = create_dai_pipeline(device_, pipeline_params, get_logger());
+  depth_config_ = pipeline_details_.depth_config;
+
+  // Register permanent callbacks on queues
+  for (const auto & spec : kImageStreamSpecs) {
+    const auto stream_id = spec.id;
+    const auto & queue_set = pipeline_details_.image_queue_sets[get_image_index(stream_id)];
+    // The streams of the network only exist when it made it into the pipeline
+    if (!queue_set.raw_queue) {
+      continue;
+    }
+    queue_set.raw_queue->addCallback(
+      [this, stream_id](const std::shared_ptr<dai::ADatatype> & message) {
+        publish_image(stream_id, message);
+      });
+    if (queue_set.compressed_queue) {
+      queue_set.compressed_queue->addCallback(
+        [this, stream_id](const std::shared_ptr<dai::ADatatype> & message) {
+          publish_compressed_image(stream_id, message);
+        });
+    }
+  }
+
+  pipeline_details_.imu_queue->addCallback(
+    [this](const std::shared_ptr<dai::ADatatype> & message) { publish_imu(message); });
+
+  pipeline_details_.pointcloud_queue->addCallback(
+    [this](const std::shared_ptr<dai::ADatatype> & message) { publish_pointcloud(message); });
+
+  if (pipeline_details_.nn_queue && pipeline_details_.nn_kind) {
+    create_nn_publishers(pipeline_details_);
+    const auto nn_kind = *pipeline_details_.nn_kind;
+    pipeline_details_.nn_queue->addCallback(
+      [this, nn_kind](const std::shared_ptr<dai::ADatatype> & message) {
+        publish_nn_result(nn_kind, message);
+      });
+  }
+
+  // All gates start closed and the sensors streaming
+  reset_control_state();
+
+  // The network queues are only set when the network made it into the pipeline
+  const bool with_nn = pipeline_details_.nn_queue != nullptr;
+
+  try {
+    pipeline_details_.pipeline->start();
+  } catch (const std::exception & e) {
+    // Some model problems only surface once the device starts the pipeline. After a few attempts
+    // drop the network, so that the camera itself still comes up.
+    if (with_nn) {
+      ++nn_failed_starts_;
+      if (nn_failed_starts_ >= kMaxNnStartAttempts) {
+        RCLCPP_ERROR_STREAM(
+          get_logger(), "Pipeline failed to start with the neural network enabled "
+                          << kMaxNnStartAttempts << " times in a row. Retrying without it.");
+      } else {
+        RCLCPP_ERROR_STREAM(
+          get_logger(), "Pipeline failed to start with the neural network enabled (attempt "
+                          << nn_failed_starts_ << " of " << kMaxNnStartAttempts << ").");
+      }
+    }
+    throw;
+  }
+
+  if (with_nn) {
+    nn_failed_starts_ = 0;
+  }
 }
 
 void OakWrapper::check_timer_callback()
 {
   if (!device_) {
-    // Connect to device
+    // Connect to device and start the pipeline. A failure at any step leaves a half initialized
+    // device and pipeline behind, so everything is released to let the next call start over.
     try {
       device_ = this->connect_to_device();
+      this->run_pipeline();
+
+      auto calibration_handler = device_->readCalibration();
+      this->fill_camera_info(calibration_handler);
+
+      device_->setIrFloodLightIntensity(params_.device.ir_flood_light_intensity);
     } catch (const std::exception & e) {
       RCLCPP_ERROR(get_logger(), "Failed to connect to device: %s", e.what());
+
+      // The device may be connected while the pipeline failed to start. Release both, so that the
+      // next attempt starts from scratch instead of carrying on with a pipeline that never ran.
+      release_device();
+
       rclcpp::sleep_for(5s);
       return;
     }
-
-    auto calibration_handler = device_->readCalibration();
-    this->fill_camera_info(calibration_handler);
-
-    // Set all output queues to blocking with size 1
-    rgb_queue_ = device_->getOutputQueue("rgb", 1, true);
-    rgb_compressed_queue_ = device_->getOutputQueue("rgb_compressed", 1, true);
-    left_queue_ = device_->getOutputQueue("left", 1, true);
-    left_compressed_queue_ = device_->getOutputQueue("left_compressed", 1, true);
-    left_rect_queue_ = device_->getOutputQueue("left_rect", 1, true);
-    left_rect_compressed_queue_ = device_->getOutputQueue("left_rect_compressed", 1, true);
-    right_queue_ = device_->getOutputQueue("right", 1, true);
-    right_compressed_queue_ = device_->getOutputQueue("right_compressed", 1, true);
-    right_rect_queue_ = device_->getOutputQueue("right_rect", 1, true);
-    right_rect_compressed_queue_ = device_->getOutputQueue("right_rect_compressed", 1, true);
-    depth_queue_ = device_->getOutputQueue("depth", 1, true);
-    imu_queue_ = device_->getOutputQueue("imu", 1, true);
-
-    // Depth Config
-    depth_config_queue_ = device_->getInputQueue("depth_config");
-
-    if (!params_.device.ir_laser_dot_projector_lazy) {
-      device_->setIrLaserDotProjectorIntensity(params_.device.ir_laser_dot_projector_intensity);
-    }
-    device_->setIrFloodLightIntensity(params_.device.ir_flood_light_intensity);
   }
 
   if (device_->isClosed()) {
     RCLCPP_ERROR(get_logger(), "Device disconnected. Freeing resources...");
-
-    // Reset all queues and device
-    rgb_queue_.reset();
-    rgb_compressed_queue_.reset();
-    left_queue_.reset();
-    left_compressed_queue_.reset();
-    left_rect_queue_.reset();
-    left_rect_compressed_queue_.reset();
-    right_queue_.reset();
-    right_compressed_queue_.reset();
-    right_rect_queue_.reset();
-    right_rect_compressed_queue_.reset();
-    depth_queue_.reset();
-    imu_queue_.reset();
-    depth_config_queue_.reset();
-    device_.reset();
-
-    // Reset callback ids
-    rgb_callback_id_ = -1;
-    rgb_compressed_callback_id_ = -1;
-    left_callback_id_ = -1;
-    left_compressed_callback_id_ = -1;
-    left_rect_callback_id_ = -1;
-    left_rect_compressed_callback_id_ = -1;
-    right_callback_id_ = -1;
-    right_compressed_callback_id_ = -1;
-    right_rect_callback_id_ = -1;
-    right_rect_compressed_callback_id_ = -1;
-    depth_callback_id_ = -1;
-    imu_callback_id_ = -1;
-
+    release_device();
     return;
   }
 
   this->check_publishers();
 }
 
-std::unique_ptr<dai::Device> OakWrapper::connect_to_device()
+void OakWrapper::release_device()
+{
+  if (pipeline_details_.pipeline) {
+    try {
+      pipeline_details_.pipeline->stop();
+    } catch (const std::exception & e) {
+      RCLCPP_WARN(get_logger(), "Failed to stop the pipeline: %s", e.what());
+    }
+  }
+  pipeline_details_ = PipelineDetails{};
+
+  device_.reset();
+
+  // A new device starts with the laser off and every gate closed
+  laser_intensity_.reset();
+  reset_control_state();
+}
+
+std::shared_ptr<dai::Device> OakWrapper::connect_to_device()
 {
   std::vector<dai::DeviceInfo> available_devices = dai::Device::getAllAvailableDevices();
   if (available_devices.empty()) {
     throw std::runtime_error("No devices detected!");
   }
 
-  std::unique_ptr<dai::Device> device;
+  std::shared_ptr<dai::Device> device;
 
-  if (params_.device.mx_id.empty() && params_.device.usb_port_id.empty()) {
+  if (params_.device.id.empty() && params_.device.usb_port_id.empty()) {
     RCLCPP_INFO(
       get_logger(),
-      "No device.mx_id or device.usb_port_id specified, connecting to the next available "
+      "No device.id or device.usb_port_id specified, connecting to the next available "
       "device.");
-    device = std::make_unique<dai::Device>(available_devices[0], dai::UsbSpeed::HIGH);
+    device = std::make_shared<dai::Device>(available_devices[0], dai::UsbSpeed::SUPER);
   } else {
     for (const auto & info : available_devices) {
-      if (!params_.device.mx_id.empty() && info.getMxId() == params_.device.mx_id) {
+      if (!params_.device.id.empty() && info.getDeviceId() == params_.device.id) {
         RCLCPP_INFO(
-          get_logger(), "Connecting to the camera using mxid: %s", params_.device.mx_id.c_str());
+          get_logger(), "Connecting to the camera using ID: %s", params_.device.id.c_str());
         if (info.state != X_LINK_BOOTED) {
-          device = std::make_unique<dai::Device>(info, dai::UsbSpeed::HIGH);
+          device = std::make_shared<dai::Device>(info, dai::UsbSpeed::SUPER);
           break;
         }
         throw std::runtime_error("Device is already booted in different process.");
@@ -301,13 +432,13 @@ std::unique_ptr<dai::Device> OakWrapper::connect_to_device()
           get_logger(), "Connecting to the camera using USB ID: %s",
           params_.device.usb_port_id.c_str());
         if (info.state != X_LINK_BOOTED) {
-          device = std::make_unique<dai::Device>(info, dai::UsbSpeed::HIGH);
+          device = std::make_shared<dai::Device>(info, dai::UsbSpeed::SUPER);
           break;
         }
         throw std::runtime_error("Device is already booted in different process.");
       }
       RCLCPP_INFO(
-        get_logger(), "Ignoring device info: MXID: %s, USB port id: %s", info.getMxId().c_str(),
+        get_logger(), "Ignoring device info: ID: %s, USB port id: %s", info.getDeviceId().c_str(),
         info.name.c_str());
     }
   }
@@ -317,10 +448,10 @@ std::unique_ptr<dai::Device> OakWrapper::connect_to_device()
   }
 
   RCLCPP_INFO_STREAM(
-    get_logger(), "Connected to device with MX ID: " << device->getMxId() << ", USB port id: "
-                                                     << device->getDeviceInfo().name);
+    get_logger(), "Connected to device with ID: " << device->getDeviceId() << ", USB port id: "
+                                                  << device->getDeviceInfo().name);
   RCLCPP_INFO_STREAM(
-    get_logger(), "USB Speed: " << UsbStrings[static_cast<int32_t>(device->getUsbSpeed())]);
+    get_logger(), "USB Speed: " << kUsbStrings[static_cast<int32_t>(device->getUsbSpeed())]);
 
   auto calibration_handler = device->readCalibration();
   auto eeprom = calibration_handler.getEepromData();
@@ -336,128 +467,156 @@ std::unique_ptr<dai::Device> OakWrapper::connect_to_device()
 
   RCLCPP_INFO_STREAM(get_logger(), "Camera sensor name: " << sensor_name);
 
-  auto pipeline = create_dai_pipeline(params_);
-  device->startPipeline(pipeline);
-
   return device;
 }
 
-void OakWrapper::check_publishers()
+void OakWrapper::check_publishers() { apply_demand(Demand(count_subscribers())); }
+
+SubscriberCounts OakWrapper::count_subscribers() const
 {
-  manage_callback(
-    rgb_img_pub_->get_subscription_count() + rgb_cam_info_pub_->get_subscription_count(),
-    rgb_queue_, rgb_callback_id_,
-    std::bind(
-      &OakWrapper::publish_image, this, rgb_img_pub_, rgb_cam_info_pub_, rgb_camera_info_,
-      rgb_queue_));
+  SubscriberCounts counts;
+  for (const auto & spec : kImageStreamSpecs) {
+    const auto & publisher_set = image_publisher_sets_[get_image_index(spec.id)];
+    // The publishers of the streams of the network only exist when nn.enabled is set
+    if (!publisher_set.image_pub) {
+      continue;
+    }
+    counts.images[get_image_index(spec.id)] = {
+      publisher_set.image_pub->get_subscription_count(),
+      publisher_set.compressed_pub ? publisher_set.compressed_pub->get_subscription_count() : 0,
+      publisher_set.camera_info_pub->get_subscription_count()};
+  }
+  counts.pointcloud = pointcloud_pub_->get_subscription_count();
+  counts.imu = imu_pub_->get_subscription_count();
+  // The publishers of the results only exist once the model is known
+  if (nn_detections_pub_) {
+    counts.nn += nn_detections_pub_->get_subscription_count();
+  }
+  if (nn_classification_pub_) {
+    counts.nn += nn_classification_pub_->get_subscription_count();
+  }
+  if (nn_segmentation_pub_) {
+    counts.nn += nn_segmentation_pub_->get_subscription_count();
+  }
+  if (nn_overlay_pub_) {
+    counts.nn += nn_overlay_pub_->get_subscription_count();
+  }
+  return counts;
+}
 
-  manage_callback(
-    rgb_compressed_pub_->get_subscription_count(), rgb_compressed_queue_,
-    rgb_compressed_callback_id_,
-    std::bind(
-      &OakWrapper::publish_compressed_image, this, rgb_compressed_pub_,
-      "oak_rgb_camera_optical_frame", rgb_compressed_queue_));
+void OakWrapper::apply_demand(const Demand & demand)
+{
+  const auto wanted_gates = demand.gate_states();
+  const bool depth_is_needed = demand.depth_needed();
 
-  manage_callback(
-    left_img_pub_->get_subscription_count() + left_cam_info_pub_->get_subscription_count(),
-    left_queue_, left_callback_id_,
-    std::bind(
-      &OakWrapper::publish_image, this, left_img_pub_, left_cam_info_pub_, left_camera_info_,
-      left_queue_));
+  // Wake the sensors up before opening anything that depends on them and put them to sleep after
+  // everything depending on them was closed
+  const auto sensors = stereo_sensor_action(
+    stereo_streaming_, demand.stereo_needed(), std::chrono::steady_clock::now(), stereo_stopped_at_,
+    kStereoRestartDelay);
+  if (sensors == StereoSensorAction::START) {
+    set_stereo_streaming(true);
+  }
 
-  manage_callback(
-    left_compressed_pub_->get_subscription_count(), left_compressed_queue_,
-    left_compressed_callback_id_,
-    std::bind(
-      &OakWrapper::publish_compressed_image, this, left_compressed_pub_,
-      "oak_left_camera_optical_frame", left_compressed_queue_));
+  // The point cloud gate limits the rate of the depth frames fed to the point cloud node. The
+  // neural network gates only exist when the network made it into the pipeline (nn.enabled can be
+  // true while the model failed to load, see run_pipeline()).
+  const int pointcloud_fps = static_cast<int>(params_.pointcloud.max_rate);
+  const bool nn_in_pipeline = pipeline_details_.nn_queue != nullptr;
+  for (const auto gate : Control::all()) {
+    if ((gate == Control::NN || gate == Control::NN_ENC) && !nn_in_pipeline) {
+      continue;
+    }
+    if (gate.follows_demand()) {
+      set_gate(
+        gate, wanted_gates.is_open(gate), gate == Control::POINT_CLOUD ? pointcloud_fps : -1);
+    }
+  }
 
-  manage_callback(
-    left_rect_img_pub_->get_subscription_count() +
-      left_rect_cam_info_pub_->get_subscription_count(),
-    left_rect_queue_, left_rect_callback_id_,
-    std::bind(
-      &OakWrapper::publish_image, this, left_rect_img_pub_, left_rect_cam_info_pub_,
-      left_rect_camera_info_, left_rect_queue_));
+  if (sensors == StereoSensorAction::STOP) {
+    set_stereo_streaming(false);
+  }
 
-  manage_callback(
-    left_rect_compressed_pub_->get_subscription_count(), left_rect_compressed_queue_,
-    left_rect_compressed_callback_id_,
-    std::bind(
-      &OakWrapper::publish_compressed_image, this, left_rect_compressed_pub_,
-      "oak_left_camera_optical_frame", left_rect_compressed_queue_));
-
-  manage_callback(
-    right_img_pub_->get_subscription_count() + right_cam_info_pub_->get_subscription_count(),
-    right_queue_, right_callback_id_,
-    std::bind(
-      &OakWrapper::publish_image, this, right_img_pub_, right_cam_info_pub_, right_camera_info_,
-      right_queue_));
-
-  manage_callback(
-    right_compressed_pub_->get_subscription_count(), right_compressed_queue_,
-    right_compressed_callback_id_,
-    std::bind(
-      &OakWrapper::publish_compressed_image, this, right_compressed_pub_,
-      "oak_right_camera_optical_frame", right_compressed_queue_));
-
-  manage_callback(
-    right_rect_img_pub_->get_subscription_count() +
-      right_rect_cam_info_pub_->get_subscription_count(),
-    right_rect_queue_, right_rect_callback_id_,
-    std::bind(
-      &OakWrapper::publish_image, this, right_rect_img_pub_, right_rect_cam_info_pub_,
-      right_rect_camera_info_, right_rect_queue_));
-
-  manage_callback(
-    right_rect_compressed_pub_->get_subscription_count(), right_rect_compressed_queue_,
-    right_rect_compressed_callback_id_,
-    std::bind(
-      &OakWrapper::publish_compressed_image, this, right_rect_compressed_pub_,
-      "oak_right_camera_optical_frame", right_rect_compressed_queue_));
-
-  manage_callback(
-    stereo_depth_pub_->get_subscription_count() + stereo_cam_info_pub_->get_subscription_count(),
-    depth_queue_, depth_callback_id_,
-    std::bind(
-      &OakWrapper::publish_image, this, stereo_depth_pub_, stereo_cam_info_pub_,
-      stereo_camera_info_, depth_queue_));
-
-  manage_callback(
-    imu_pub_->get_subscription_count(), imu_queue_, imu_callback_id_,
-    std::bind(&OakWrapper::publish_imu, this));
-
-  if (params_.device.ir_laser_dot_projector_lazy) {
-    const bool should_be_active =
-      stereo_depth_pub_->get_subscription_count() + stereo_cam_info_pub_->get_subscription_count() >
-      0;
-    if (should_be_active && !laser_dot_projector_active_) {
-      device_->setIrLaserDotProjectorIntensity(params_.device.ir_laser_dot_projector_intensity);
-      laser_dot_projector_active_ = true;
-    } else if (!should_be_active && laser_dot_projector_active_) {
-      device_->setIrLaserDotProjectorIntensity(0.0);
-      laser_dot_projector_active_ = false;
+  // The IR laser dot projector follows the parameters at runtime: it is always on, or with the lazy
+  // parameter only while depth is needed. The intensity is applied whenever it differs from what
+  // the device was last given, so a changed intensity takes effect while the projector is on.
+  if (!device_->isClosed()) {
+    const auto intensity = laser_intensity(
+      params_.device.ir_laser_dot_projector_lazy, depth_is_needed,
+      params_.device.ir_laser_dot_projector_intensity);
+    if (laser_intensity_ != intensity) {
+      device_->setIrLaserDotProjectorIntensity(intensity);
+      laser_intensity_ = intensity;
     }
   }
 }
 
-void OakWrapper::manage_callback(
-  int subscription_count, std::shared_ptr<dai::DataOutputQueue> queue, int & callback_id,
-  std::function<void()> callback)
+void OakWrapper::reset_control_state()
 {
-  const bool should_be_active = subscription_count > 0;
-  const bool is_active = callback_id >= 0;
+  for (auto & state : control_state_) {
+    state = false;
+  }
+  gate_fps_.fill(-1);
+  // The stereo sensors stream after the pipeline was started
+  stereo_streaming_ = true;
+}
 
-  if (should_be_active && !is_active) {
-    RCLCPP_INFO_STREAM(
-      get_logger(), "Activating callback for \"" << queue->getName() << "\" queue");
-    callback_id = queue->addCallback(callback);
-    queue->tryGetAll();  // Clear any existing data in the queue
-  } else if (!should_be_active && is_active) {
-    RCLCPP_INFO_STREAM(
-      get_logger(), "Deactivating callback for \"" << queue->getName() << "\" queue");
-    queue->removeCallback(callback_id);
-    callback_id = -1;
+void OakWrapper::set_gate(Control gate, bool should_be_open, int fps)
+{
+  auto & is_open = control_state_[gate.index()];
+  auto & sent_fps = gate_fps_[gate.index()];
+
+  // An open gate is opened again to apply a changed rate
+  const bool open_changed = should_be_open != is_open;
+  const bool fps_changed = should_be_open && fps != sent_fps;
+  if (!open_changed && !fps_changed) {
+    return;
+  }
+
+  std::ostringstream message;
+  if (open_changed) {
+    message << (should_be_open ? "Opening" : "Closing") << " gate for \"" << gate.name()
+            << "\" stream";
+  } else {
+    message << "Changing the rate of the gate for \"" << gate.name() << "\" stream";
+  }
+  if (should_be_open && fps > 0) {
+    message << " (" << fps << " fps)";
+  }
+  if (gate.is_internal()) {
+    RCLCPP_DEBUG_STREAM(get_logger(), message.str());
+  } else {
+    RCLCPP_INFO_STREAM(get_logger(), message.str());
+  }
+
+  auto gate_control = std::make_shared<dai::GateControl>(should_be_open, -1, fps);
+  send_control(pipeline_details_, gate, gate_control);
+
+  is_open = should_be_open;
+  sent_fps = should_be_open ? fps : -1;
+}
+
+void OakWrapper::set_stereo_streaming(bool streaming)
+{
+  if (streaming == stereo_streaming_) {
+    return;
+  }
+
+  RCLCPP_INFO_STREAM(
+    get_logger(), (streaming ? "Starting" : "Stopping") << " the stereo camera sensors");
+
+  for (const Control sensor : {Control::CAMERA_B, Control::CAMERA_C}) {
+    auto control = std::make_shared<dai::CameraControl>();
+    if (streaming) {
+      control->setStartStreaming();
+    } else {
+      control->setStopStreaming();
+    }
+    send_control(pipeline_details_, sensor, control);
+  }
+  stereo_streaming_ = streaming;
+  if (!streaming) {
+    stereo_stopped_at_ = std::chrono::steady_clock::now();
   }
 }
 
@@ -485,106 +644,259 @@ void OakWrapper::update_parameters()
 
 void OakWrapper::send_parameters() const
 {
-  dai::StereoDepthConfig config;
-  config.set(depth_config_);
-  depth_config_queue_->send(config);
-
-  if (!params_.device.ir_laser_dot_projector_lazy) {
-    device_->setIrLaserDotProjectorIntensity(params_.device.ir_laser_dot_projector_intensity);
+  if (pipeline_details_.depth_config_queue) {
+    pipeline_details_.depth_config_queue->send(
+      std::make_shared<dai::StereoDepthConfig>(depth_config_));
   }
+
+  // The IR laser dot projector is updated by the periodic check, see check_publishers()
   device_->setIrFloodLightIntensity(params_.device.ir_flood_light_intensity);
 }
 
 void OakWrapper::publish_image(
-  std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::Image>> img_pub,
-  std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CameraInfo>> cam_info_pub,
-  sensor_msgs::msg::CameraInfo cam_info, std::shared_ptr<dai::DataOutputQueue> queue)
+  ImageStreamId stream_id, const std::shared_ptr<dai::ADatatype> & message)
 {
-  auto in_data = queue->tryGet<dai::ImgFrame>();
+  const auto in_data = std::dynamic_pointer_cast<dai::ImgFrame>(message);
   if (!in_data) {
-    RCLCPP_WARN_STREAM(
-      get_logger(), "Failed to get data from \"" << queue->getName() << "\" queue");
+    RCLCPP_WARN(get_logger(), "Received a message that is not an image frame");
     return;
   }
 
-  cam_info.header.stamp =
-    dai::ros::getFrameTime(ros_base_time_, steady_base_time_, in_data->getTimestamp());
-  cam_info_pub->publish(cam_info);
+  const auto & spec = get_image_stream_spec(stream_id);
+  const auto & publisher_set = image_publisher_sets_[get_image_index(stream_id)];
 
-  auto image = std::make_unique<sensor_msgs::msg::Image>();
-
-  image->header = cam_info.header;
-  image->width = in_data->getWidth();
-  image->height = in_data->getHeight();
-  image->is_bigendian = 1U;
-
-  if (in_data->getType() == dai::RawImgFrame::Type::NV12) {
-    image->encoding = "bgr8";
-    image->step = image->width * 3;
-    image->data.resize(image->width * image->height * 3);
-
-    cv::Mat const in_mat(
-      cv::Size(in_data->getWidth(), in_data->getHeight() * 3 / 2), CV_8UC1,
-      in_data->getData().data());
-    cv::Mat out_mat(
-      cv::Size(in_data->getWidth(), in_data->getHeight()), CV_8UC3, image->data.data());
-    cv::cvtColor(in_mat, out_mat, cv::ColorConversionCodes::COLOR_YUV2BGR_NV12);
-  } else if (in_data->getType() == dai::RawImgFrame::Type::RAW8) {
-    image->encoding = "mono8";
-    image->step = image->width;
-    image->data = std::move(in_data->getData());
-  } else if (in_data->getType() == dai::RawImgFrame::Type::RAW16) {
-    image->encoding = "16UC1";
-    image->is_bigendian = 0U;
-    image->step = image->width * 2;
-    image->data = std::move(in_data->getData());
+  // The raw gate of a stream with a compressed variant is only open for the raw image, except for
+  // the passthrough, which comes out of the network that also runs for the detections and the
+  // overlay. The overlay is drawn on the same image
+  const bool overlay_wanted = stream_id == ImageStreamId::NN_PASSTHROUGH && nn_overlay_pub_ &&
+                              nn_overlay_pub_->get_subscription_count() > 0;
+  if (
+    spec.has_compressed() && publisher_set.image_pub->get_subscription_count() == 0 &&
+    !overlay_wanted) {
+    return;
   }
 
-  img_pub->publish(std::move(image));
+  // The intrinsics depend on the crop, resize and rotation of the frame, which only DepthAI knows
+  auto cam_info = get_camera_info_from_frame(
+    in_data->getTransformation(), in_data->getWidth(), in_data->getHeight(),
+    publisher_set.calibration_info, spec.rotated_at_sensor);
+  cam_info.header.stamp = frame_clock_.to_ros_time(in_data->getTimestamp());
+
+  auto image = to_ros_image(*in_data, cam_info.header, get_logger());
+  if (!image) {
+    return;
+  }
+
+  if (overlay_wanted) {
+    if (auto overlay = nn_overlay_.set_image(*image, in_data->getSequenceNum())) {
+      nn_overlay_pub_->publish(std::move(overlay));
+    }
+  }
+
+  publisher_set.camera_info_pub->publish(cam_info);
+  publisher_set.image_pub->publish(std::move(image));
 }
 
 void OakWrapper::publish_compressed_image(
-  std::shared_ptr<rclcpp::Publisher<sensor_msgs::msg::CompressedImage>> img_pub,
-  const std::string & frame_id, std::shared_ptr<dai::DataOutputQueue> queue)
+  ImageStreamId stream_id, const std::shared_ptr<dai::ADatatype> & message)
 {
-  auto in_data = queue->tryGet<dai::ImgFrame>();
+  const auto in_data = std::dynamic_pointer_cast<dai::EncodedFrame>(message);
   if (!in_data) {
-    RCLCPP_WARN_STREAM(
-      get_logger(), "Failed to get data from \"" << queue->getName() << "\" queue");
+    RCLCPP_WARN(get_logger(), "Received a message that is not an encoded frame");
     return;
   }
 
-  auto image = std::make_unique<sensor_msgs::msg::CompressedImage>();
-  image->header.stamp =
-    dai::ros::getFrameTime(ros_base_time_, steady_base_time_, in_data->getTimestamp());
-  image->header.frame_id = frame_id;
-  image->format = "jpeg";
-  image->data = std::move(in_data->getData());
+  const auto & spec = get_image_stream_spec(stream_id);
+  const auto & publisher_set = image_publisher_sets_[get_image_index(stream_id)];
+  const auto stamp = frame_clock_.to_ros_time(in_data->getTimestamp());
 
-  img_pub->publish(std::move(image));
+  // The raw image publishes the camera info while it is subscribed. Otherwise the compressed
+  // stream (which is also opened for camera info subscribers) takes over.
+  if (
+    publisher_set.image_pub->get_subscription_count() == 0 &&
+    publisher_set.camera_info_pub->get_subscription_count() > 0) {
+    auto cam_info = get_camera_info_from_frame(
+      in_data->transformation, in_data->getWidth(), in_data->getHeight(),
+      publisher_set.calibration_info, spec.rotated_at_sensor);
+    cam_info.header.stamp = stamp;
+    publisher_set.camera_info_pub->publish(cam_info);
+  }
+
+  if (publisher_set.compressed_pub->get_subscription_count() == 0) {
+    return;
+  }
+
+  auto header = publisher_set.calibration_info.header;
+  header.stamp = stamp;
+  publisher_set.compressed_pub->publish(to_ros_compressed_image(*in_data, header));
 }
 
-void OakWrapper::publish_imu()
+void OakWrapper::publish_imu(const std::shared_ptr<dai::ADatatype> & message)
 {
-  auto in_data = imu_queue_->tryGet<dai::IMUData>();
+  auto in_data = std::dynamic_pointer_cast<dai::IMUData>(message);
   if (!in_data) {
-    RCLCPP_WARN_STREAM(
-      get_logger(), "Failed to get data from \"" << imu_queue_->getName() << "\" queue");
+    RCLCPP_WARN(get_logger(), "Received a message that is not IMU data");
     return;
   }
 
-  std::deque<sensor_msgs::msg::Imu> op_msgs;
-  imu_converter_->toRosMsg(in_data, op_msgs);
-
-  while (!op_msgs.empty()) {
-    sensor_msgs::msg::Imu imu = op_msgs.front();
-    op_msgs.pop_front();
-
-    // Mark the orientation as unknown
-    imu.orientation_covariance[0] = -1.0;
-
+  for (const auto & imu : imu_converter_->convert(*in_data, frame_clock_)) {
     imu_pub_->publish(imu);
   }
+}
+
+void OakWrapper::publish_pointcloud(const std::shared_ptr<dai::ADatatype> & message)
+{
+  auto in_data = std::dynamic_pointer_cast<dai::PointCloudData>(message);
+  if (!in_data) {
+    RCLCPP_WARN(get_logger(), "Received a message that is not point cloud data");
+    return;
+  }
+
+  pointcloud_pub_->publish(pointcloud_converter_->convert(*in_data, frame_clock_));
+}
+
+void OakWrapper::publish_nn_result(NnKind kind, const std::shared_ptr<dai::ADatatype> & message)
+{
+  switch (kind) {
+    case NnKind::DETECTION:
+      publish_detections(message);
+      break;
+    case NnKind::CLASSIFICATION:
+      publish_classification(message);
+      break;
+    case NnKind::SEGMENTATION:
+      publish_segmentation(message);
+      break;
+  }
+}
+
+void OakWrapper::update_nn_overlay(NnResult result, std::int64_t sequence)
+{
+  if (nn_overlay_pub_->get_subscription_count() == 0) {
+    return;
+  }
+  if (auto overlay = nn_overlay_.set_result(std::move(result), sequence)) {
+    nn_overlay_pub_->publish(std::move(overlay));
+  }
+}
+
+void OakWrapper::publish_detections(const std::shared_ptr<dai::ADatatype> & message)
+{
+  const auto in_data = std::dynamic_pointer_cast<dai::ImgDetections>(message);
+  if (!in_data) {
+    RCLCPP_WARN(get_logger(), "Received a message that is not a set of detections");
+    return;
+  }
+
+  std_msgs::msg::Header header;
+  header.frame_id = tf_frame("oak_rgb_camera_optical_frame");
+  header.stamp = frame_clock_.to_ros_time(in_data->getTimestamp());
+  auto detections = to_ros_detections(*in_data, header);
+
+  if (nn_detections_pub_->get_subscription_count() > 0) {
+    nn_detections_pub_->publish(detections);
+  }
+
+  // The publisher only exists for a model that has masks
+  auto mask = nn_segmentation_pub_ ? to_ros_instance_mask(*in_data, header) : std::nullopt;
+  if (mask) {
+    if (nn_segmentation_pub_->get_subscription_count() > 0) {
+      nn_segmentation_pub_->publish(*mask);
+    }
+    update_nn_overlay(
+      InstanceResult{std::move(detections), std::move(*mask)}, in_data->getSequenceNum());
+  } else {
+    update_nn_overlay(std::move(detections), in_data->getSequenceNum());
+  }
+}
+
+void OakWrapper::publish_classification(const std::shared_ptr<dai::ADatatype> & message)
+{
+  const auto in_data = std::dynamic_pointer_cast<dai::beta::Classifications>(message);
+  if (!in_data) {
+    RCLCPP_WARN(get_logger(), "Received a message that is not a classification");
+    return;
+  }
+
+  std_msgs::msg::Header header;
+  header.frame_id = tf_frame("oak_rgb_camera_optical_frame");
+  header.stamp = frame_clock_.to_ros_time(in_data->getTimestamp());
+  auto classification = to_ros_classification(*in_data, header, kMaxClassifications);
+
+  if (nn_classification_pub_->get_subscription_count() > 0) {
+    nn_classification_pub_->publish(classification);
+  }
+  update_nn_overlay(std::move(classification), in_data->getSequenceNum());
+}
+
+void OakWrapper::publish_segmentation(const std::shared_ptr<dai::ADatatype> & message)
+{
+  const auto in_data = std::dynamic_pointer_cast<dai::SegmentationMask>(message);
+  if (!in_data) {
+    RCLCPP_WARN(get_logger(), "Received a message that is not a segmentation mask");
+    return;
+  }
+
+  std_msgs::msg::Header header;
+  header.frame_id = tf_frame("oak_rgb_camera_optical_frame");
+  header.stamp = frame_clock_.to_ros_time(in_data->getTimestamp());
+  auto mask = to_ros_segmentation(*in_data, header);
+  if (!mask) {
+    return;
+  }
+
+  if (nn_segmentation_pub_->get_subscription_count() > 0) {
+    nn_segmentation_pub_->publish(*mask);
+  }
+  update_nn_overlay(std::move(*mask), in_data->getSequenceNum());
+}
+
+void OakWrapper::capture_still(
+  const std_srvs::srv::Trigger::Request::SharedPtr /*request*/,
+  std_srvs::srv::Trigger::Response::SharedPtr response)
+{
+  if (
+    !device_ || device_->isClosed() || !pipeline_details_.control_queue ||
+    !pipeline_details_.still_image_queue || !calibration_handler_) {
+    response->success = false;
+    response->message = "Device is not connected";
+    RCLCPP_WARN_STREAM(get_logger(), "Still image capture failed: " << response->message);
+    return;
+  }
+
+  // Drop anything left over from a previous, timed out capture
+  pipeline_details_.still_image_queue->tryGetAll();
+  send_control(pipeline_details_, Control::STILL, dai::GateControl::openGate(1));
+
+  bool timed_out = false;
+  auto in_data =
+    pipeline_details_.still_image_queue->get<dai::ImgFrame>(kStillCaptureTimeout, timed_out);
+  if (timed_out || !in_data) {
+    response->success = false;
+    response->message = "Timed out waiting for the still image frame";
+    RCLCPP_WARN_STREAM(get_logger(), "Still image capture failed: " << response->message);
+    return;
+  }
+
+  sensor_msgs::msg::CameraInfo cam_info = get_still_camera_info(*in_data);
+  cam_info.header.stamp = frame_clock_.to_ros_time(in_data->getTimestamp());
+
+  auto image = to_ros_image(*in_data, cam_info.header, get_logger());
+  if (!image) {
+    response->success = false;
+    response->message = "Failed to convert the still image frame";
+    RCLCPP_WARN_STREAM(get_logger(), "Still image capture failed: " << response->message);
+    return;
+  }
+
+  RCLCPP_INFO_STREAM(
+    get_logger(), "Captured still image (" << image->width << "x" << image->height << ")");
+
+  still_cam_info_pub_->publish(cam_info);
+  still_image_pub_->publish(std::move(image));
+
+  response->success = true;
+  response->message = "Captured still image";
 }
 
 }  // namespace raph_oak
