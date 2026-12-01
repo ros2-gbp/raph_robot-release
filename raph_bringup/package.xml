@@ -2,7 +2,7 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>raph_bringup</name>
-  <version>1.1.2</version>
+  <version>1.2.0</version>
   <description>
     Scripts and launch files for starting basic Raph Rover functionalities.
   </description>
@@ -16,18 +16,16 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <exec_depend>compressed_image_transport</exec_depend>
   <exec_depend>compressed_depth_image_transport</exec_depend>
-  <exec_depend>depth_image_proc</exec_depend>
-  <exec_depend>image_proc</exec_depend>
   <exec_depend>image_transport</exec_depend>
   <exec_depend>laser_filters</exec_depend>
   <exec_depend>rosapi</exec_depend>
   <exec_depend>rosbridge_server</exec_depend>
-  <exec_depend>rplidar_ros</exec_depend>
+  <exec_depend>rplidar_driver</exec_depend>
   <exec_depend>web_video_server</exec_depend>
 
   <exec_depend>raph_description</exec_depend>
+  <exec_depend>raph_fw</exec_depend>
   <exec_depend>raph_interfaces</exec_depend>
   <exec_depend>raph_oak</exec_depend>
 
