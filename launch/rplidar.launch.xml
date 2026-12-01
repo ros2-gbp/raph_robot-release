@@ -4,19 +4,18 @@
     default=""
     description="The prefix added to each published TF frame id" />
 
-  <node namespace="rplidar"
-    name="rplidar_node"
-    pkg="rplidar_ros"
-    exec="rplidar_node">
-    <param from="$(find-pkg-share raph_bringup)/config/rplidar.yaml" />
+  <lifecycle_node namespace="rplidar"
+    name="rplidar_driver"
+    pkg="rplidar_driver"
+    exec="rplidar_node"
+    autostart="true">
     <param name="frame_id" value="$(var tf_frame_prefix)laser_frame" />
-  </node>
+  </lifecycle_node>
 
   <node namespace="rplidar"
-    name="box_filter"
     pkg="laser_filters"
     exec="scan_to_scan_filter_chain">
-    <param from="$(find-pkg-share raph_bringup)/config/box_filter.yaml" />
+    <param name="filter1.params.box_frame" value="$(var tf_frame_prefix)base_link" />
     <remap from="scan_in" to="scan" />
   </node>
 
