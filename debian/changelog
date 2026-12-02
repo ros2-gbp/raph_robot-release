@@ -1,0 +1,53 @@
+ros-jazzy-raph-oak (1.2.1-1bookworm) bookworm; urgency=high
+
+
+
+ -- "Fictionlab" <support@fictionlab.pl>  Wed, 02 Dec 2026 00:00:00 -0000
+
+ros-jazzy-raph-oak (1.2.0-1bookworm) bookworm; urgency=high
+
+  * feat: Support object detection models from Model Zoo, publish detection overlay (#24 <https://github.com/Rapha-Rover/rapha_robot/issues/24>)
+  * refactor: Take the still image camera info intrinsics from the frame
+  * refactor: Take the camera info intrinsics of every image stream from the frame (#27 <https://github.com/Rapha-Rover/rapha_robot/issues/27>)
+  * refactor: Change constants naming conventions (#26 <https://github.com/Rapha-Rover/rapha_robot/issues/26>)
+  * refactor: Move ros image conversions to conversions.cpp (#25 <https://github.com/Rapha-Rover/rapha_robot/issues/25>)
+  * refactor: Make raph_oak more modular and extendable, add tf_frame_prefix parameter (#22 <https://github.com/Rapha-Rover/rapha_robot/issues/22>)
+  * feat: DepthAI v3 migration (#19 <https://github.com/Rapha-Rover/rapha_robot/issues/19>)
+  * chore: Don't run clang-tidy test by default (#14 <https://github.com/Rapha-Rover/rapha_robot/issues/14>)
+  * Contributors: Błażej Sowa, Filip Szkudlarek
+
+ -- "Fictionlab" <support@fictionlab.pl>  Tue, 01 Dec 2026 00:00:00 -0000
+
+ros-jazzy-raph-oak (1.1.2-1bookworm) bookworm; urgency=high
+
+
+
+ -- "Fictionlab" <support@fictionlab.pl>  Fri, 12 Jun 2026 00:00:00 -0000
+
+ros-jazzy-raph-oak (1.1.1-1bookworm) bookworm; urgency=high
+
+
+
+ -- "Fictionlab" <support@fictionlab.pl>  Wed, 25 Mar 2026 00:00:00 -0000
+
+ros-jazzy-raph-oak (1.1.0-1bookworm) bookworm; urgency=high
+
+  * feat: Add ruff and pre-commit config (#9 <https://github.com/Rapha-Rover/rapha_robot/issues/9>)
+  * feat: Add custom OAK wrapper (#8 <https://github.com/Rapha-Rover/rapha_robot/issues/8>)
+  * Contributors: Aleksander Szymański, Błażej Sowa
+
+ -- "Fictionlab" <support@fictionlab.pl>  Wed, 25 Mar 2026 00:00:00 -0000
+
+ros-jazzy-raph-oak (1.0.0-1bookworm) bookworm; urgency=high
+
+
+
+ -- "Fictionlab" <support@fictionlab.pl>  Mon, 08 Dec 2025 00:00:00 -0000
+
+ros-jazzy-raph-oak (0.0.1-1bookworm) bookworm; urgency=high
+
+
+
+ -- "Fictionlab" <support@fictionlab.pl>  Mon, 22 Jul 2024 00:00:00 -0000
+
+
